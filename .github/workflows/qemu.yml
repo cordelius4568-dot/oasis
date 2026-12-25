@@ -1,0 +1,188 @@
+name: oasis qemu image
+
+on:
+  workflow_dispatch:
+    inputs:
+      sets:
+        description: "Package sets (sets.lua): core desktop devel extra media net"
+        default: "core desktop"
+      disk_size:
+        description: "Disk size"
+        default: "4G"
+      kernel_version:
+        description: "Linux version (empty = latest longterm)"
+        default: ""
+
+env:
+  # upstream commit matching the zip (used if the repo has no submodule links)
+  OASIS_REF: 36394f179a74d92a96481980901569ce35e09d7b
+
+jobs:
+  kernel:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y flex bison bc libelf-dev libssl-dev
+
+      - name: Build kernel
+        env:
+          VER: ${{ inputs.kernel_version }}
+        run: |
+          [ -n "$VER" ] || VER=$(curl -fsSL https://www.kernel.org/releases.json |
+            jq -r '[.releases[] | select(.moniker=="longterm")][0].version')
+          curl -fL "https://cdn.kernel.org/pub/linux/kernel/v${VER%%.*}.x/linux-$VER.tar.xz" | tar xJ
+          cd "linux-$VER"
+          make x86_64_defconfig kvm_guest.config
+          # no initramfs, so everything needed to boot must be built in
+          for o in DEVTMPFS DEVTMPFS_MOUNT VIRTIO_PCI VIRTIO_BLK VIRTIO_NET VIRTIO_CONSOLE \
+                   EXT4_FS TMPFS UNIX98_PTYS SERIAL_8250 SERIAL_8250_CONSOLE INPUT_EVDEV \
+                   DRM DRM_VIRTIO_GPU DRM_FBDEV_EMULATION FRAMEBUFFER_CONSOLE FUSE_FS; do
+            scripts/config --enable "$o"
+          done
+          make olddefconfig
+          make -j"$(nproc)" bzImage
+          cp arch/x86/boot/bzImage ../bzImage
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: kernel
+          path: bzImage
+          retention-days: 1
+
+  image:
+    needs: kernel
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: repo
+          fetch-depth: 0
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bison lua5.2 ninja-build nasm libwayland-dev libwayland-bin \
+            libpng-dev zstd qemu-utils e2fsprogs
+          git config --global user.name oasis
+          git config --global user.email oasis@localhost
+
+      - name: Install musl toolchain
+        run: |
+          mkdir "$RUNNER_TEMP/tc"
+          curl -fL https://github.com/oasislinux/musl-cross-make/releases/latest/download/toolchain-x86_64_x86_64-linux-musl.tar.zst |
+            zstd -dc | tar x -C "$RUNNER_TEMP/tc"
+          echo "$RUNNER_TEMP/tc/toolchain-x86_64/bin" >>"$GITHUB_PATH"
+
+      - name: Prepare source tree
+        run: |
+          if git -C repo ls-files -s pkg/awk/src | grep -q '^160000'; then
+            mv repo oasis
+          else
+            # zip uploads lose the submodule commits: take them from upstream
+            git clone https://github.com/oasislinux/oasis oasis
+            git -C oasis checkout -q "$OASIS_REF"
+            tar -C repo --exclude=./.git -cf - . | tar -C oasis -xf -
+            git -C oasis add -A
+            git -C oasis commit -qm overlay --allow-empty
+          fi
+
+      - name: Build oasis
+        working-directory: oasis
+        env:
+          SETS: ${{ inputs.sets }}
+        run: |
+          cat >config.lua <<'EOF'
+          local sets = dofile(basedir..'/sets.lua')
+          local fs = {}
+          for name in os.getenv('SETS'):gmatch('%S+') do
+            local spec = {sets[name] or error('unknown set: '..name)}
+            if name ~= 'devel' then
+              spec.exclude = {'^include/', '^lib/.*%.a$'}
+            end
+            table.insert(fs, spec)
+          end
+          return {
+            builddir='out',
+            fs=fs,
+            target={platform='x86_64-linux-musl', cflags='-Os -fPIE -pipe', ldflags='-s -static-pie', pie=true},
+            host={cflags='-pipe', ldflags=''},
+            repo={path='$builddir/root.git', flags='--bare', tag='tree', branch='main'},
+          }
+          EOF
+          export PATH="$PATH:/usr/sbin"   # zic
+          lua setup.lua
+          # sources come from many servers, so retry transient failures
+          ninja || { sleep 60; ninja; } || { sleep 180; ninja; }
+          ninja commit
+
+      - name: Create QEMU image
+        env:
+          DISK_SIZE: ${{ inputs.disk_size }}
+        run: |
+          mkdir rootfs dist
+          git -C oasis/out/root.git -c tar.umask=022 archive main | sudo tar -x -C rootfs
+          sudo rootfs/libexec/applyperms -d rootfs
+
+          # the etc repo has a ready-made branch for QEMU
+          git clone --depth 1 --branch qemu https://github.com/oasislinux/etc etc
+          sudo mkdir -p rootfs/etc
+          git -C etc -c tar.umask=022 archive HEAD | sudo tar -x -C rootfs/etc
+          sudo rootfs/libexec/applyperms -d rootfs/etc
+          sudo rm rootfs/etc/.perms
+
+          cd rootfs
+          sudo mkdir -p boot dev proc sys run tmp mnt root home/oasis var/db var/empty var/log
+          sudo chmod 700 root
+          sudo chmod 1777 tmp
+          sudo chown 1000:1000 home/oasis
+          sudo touch var/log/lastlog
+          # single unpartitioned virtio disk
+          sudo sed -i '/^\/dev\//d' etc/fstab
+          echo '/dev/vda / ext4 relatime 0 1' | sudo tee -a etc/fstab
+          # login on the serial port
+          sudo cp -a etc/perp/getty@hvc0 etc/perp/getty@ttyS0
+          sudo chmod 1755 etc/perp/getty@ttyS0
+          cd ..
+
+          sudo mke2fs -q -t ext4 -d rootfs rootfs.img "$DISK_SIZE"
+          sudo qemu-img convert -c -O qcow2 rootfs.img dist/oasis.qcow2
+          sudo chown "$USER" dist/oasis.qcow2
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: kernel
+          path: dist
+
+      - name: Add run script
+        run: |
+          cat >dist/run.sh <<'EOF'
+          #!/bin/sh
+          # usage: sh run.sh      graphical window
+          #        sh run.sh -s   serial console (exit: Ctrl-a x)
+          cd "$(dirname "$0")" || exit 1
+          cmdline='root=/dev/vda rw init=/bin/sinit'
+          if [ "$1" = -s ]; then
+            shift
+            set -- -nographic "$@"
+            cmdline="$cmdline console=ttyS0"
+          else
+            set -- -vga none -device virtio-vga -serial mon:stdio "$@"
+            cmdline="$cmdline console=ttyS0 console=tty0"
+          fi
+          [ -w /dev/kvm ] && set -- -enable-kvm -cpu host "$@"
+          exec qemu-system-x86_64 -m 2G -smp 2 \
+            -kernel bzImage -append "$cmdline" \
+            -drive file=oasis.qcow2,if=virtio,format=qcow2 \
+            -nic user,model=virtio-net-pci "$@"
+          EOF
+          chmod +x dist/run.sh
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: oasis-qemu-x86_64
+          path: dist/
+          compression-level: 1
+          if-no-files-found: error
